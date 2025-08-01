@@ -1,0 +1,4 @@
+node_modules
+*.tiff
+*.tif
+*.mbtiles
