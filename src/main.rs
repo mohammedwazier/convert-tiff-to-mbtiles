@@ -62,13 +62,17 @@ impl MBTilesWriter {
         conn.execute_batch("PRAGMA journal_mode=WAL")
             .context("Failed to set WAL mode")?;
         
-        // Optimize SQLite settings
-        conn.execute_batch("PRAGMA synchronous=NORMAL")
+        // Optimize SQLite settings for performance
+        conn.execute_batch("PRAGMA synchronous=OFF")
             .context("Failed to set synchronous mode")?;
-        conn.execute_batch("PRAGMA cache_size=10000")
+        conn.execute_batch("PRAGMA cache_size=50000")
             .context("Failed to set cache size")?;
         conn.execute_batch("PRAGMA temp_store=memory")
             .context("Failed to set temp store")?;
+        conn.execute_batch("PRAGMA mmap_size=268435456")
+            .context("Failed to set mmap size")?;
+        conn.execute_batch("PRAGMA page_size=65536")
+            .context("Failed to set page size")?;
 
         // Create MBTiles schema
         conn.execute(
@@ -122,19 +126,28 @@ impl MBTilesWriter {
         Ok(())
     }
 
-    fn write_tile(&self, zoom: u8, x: u32, y: u32, tile_data: &[u8]) -> Result<()> {
+    fn write_tiles_batch(&self, tiles: &[(u8, u32, u32, Vec<u8>)]) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction().context("Failed to start batch transaction")?;
         
-        // Convert from XYZ to TMS coordinate system (flip Y)
-        let tms_y = (1 << zoom) - 1 - y;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)"
+            ).context("Failed to prepare statement")?;
+            
+            for (zoom, x, y, tile_data) in tiles {
+                // Convert from XYZ to TMS coordinate system (flip Y)
+                let tms_y = (1 << zoom) - 1 - y;
+                stmt.execute(params![zoom, x, tms_y, tile_data])
+                    .context("Failed to insert tile in batch")?;
+            }
+        }
         
-        conn.execute(
-            "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
-            params![zoom, x, tms_y, tile_data],
-        ).context("Failed to insert tile")?;
-        
+        tx.commit().context("Failed to commit batch transaction")?;
         Ok(())
     }
+
+
 
     fn finalize(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
@@ -156,22 +169,30 @@ fn extract_tile(img: &DynamicImage, x: u32, y: u32, tile_size: u32, zoom_scale: 
     
     // Check bounds
     if crop_x >= img.width() || crop_y >= img.height() {
-        // Return transparent tile for out-of-bounds
-        let transparent_img = DynamicImage::new_rgba8(tile_size, tile_size);
-        let mut buffer = Vec::new();
-        transparent_img.write_to(&mut std::io::Cursor::new(&mut buffer), ImageFormat::Png)
-            .context("Failed to encode transparent tile")?;
-        return Ok(buffer);
+        // Return empty tile data for out-of-bounds (skip empty tiles)
+        return Ok(Vec::new());
     }
     
     let actual_width = std::cmp::min(scaled_tile_size, img.width() - crop_x);
     let actual_height = std::cmp::min(scaled_tile_size, img.height() - crop_y);
     
-    let cropped = img.crop_imm(crop_x, crop_y, actual_width, actual_height);
-    let resized = cropped.resize(tile_size, tile_size, image::imageops::FilterType::Lanczos3);
+    // Skip tiles that are too small to be meaningful
+    if actual_width < 4 || actual_height < 4 {
+        return Ok(Vec::new());
+    }
     
-    let mut buffer = Vec::new();
-    resized.write_to(&mut std::io::Cursor::new(&mut buffer), ImageFormat::Png)
+    let cropped = img.crop_imm(crop_x, crop_y, actual_width, actual_height);
+    
+    // Only resize if necessary
+    let final_img = if actual_width != tile_size || actual_height != tile_size {
+        cropped.resize(tile_size, tile_size, image::imageops::FilterType::Lanczos3)
+    } else {
+        cropped
+    };
+    
+    // Pre-allocate buffer with estimated size
+    let mut buffer = Vec::with_capacity(tile_size as usize * tile_size as usize / 4);
+    final_img.write_to(&mut std::io::Cursor::new(&mut buffer), ImageFormat::Png)
         .context("Failed to encode tile as PNG")?;
     
     Ok(buffer)
@@ -267,11 +288,27 @@ fn main() -> Result<()> {
             .flat_map(|x| (0..tiles_y).map(move |y| (x, y)))
             .collect();
         
-        // Process tiles in parallel
-        coords.par_iter().try_for_each(|&(x, y)| -> Result<()> {
-            let tile_data = extract_tile(&img, x, y, args.tile_size, zoom_scale)?;
-            writer.write_tile(zoom, x, y, &tile_data)?;
-            progress.inc(1);
+        // Process tiles in parallel with batching
+        // Use larger chunks for better database performance
+        let batch_size = 500; // Optimized for better throughput
+        let batches = coords.chunks(batch_size);
+        
+        batches.par_bridge().try_for_each(|chunk| -> Result<()> {
+            let mut batch_tiles = Vec::with_capacity(chunk.len());
+            
+            for &(x, y) in chunk {
+                let tile_data = extract_tile(&img, x, y, args.tile_size, zoom_scale)?;
+                // Skip empty tiles to save space and processing time
+                if !tile_data.is_empty() {
+                    batch_tiles.push((zoom, x, y, tile_data));
+                }
+            }
+            
+            // Only write batch if there are tiles to write
+            if !batch_tiles.is_empty() {
+                writer.write_tiles_batch(&batch_tiles)?;
+            }
+            progress.inc(chunk.len() as u64);
             Ok(())
         })?;
     }
