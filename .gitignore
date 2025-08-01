@@ -3,3 +3,4 @@ node_modules
 *.tiff
 *.tif
 *.mbtiles
+*.mbtiles-*
